@@ -639,13 +639,16 @@ function fallbackCopy(text, done) {
   ta.remove();
 }
 
-function curlScript(files) {
+function curlScript(files) { // 数据源不受信: 段清洗防穿越 + 单引号转义防注入
   const tag = state.tag;
-  const lines = ['# ' + tag + ' / ' + state.board + ' — ' + files.length + ' files',
+  const sq = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  const cl = s => String(s).replace(/[\r\n]/g, ' '); // 头行插值统一去换行, 防跳出 # 注释
+  const rel = f => [safeSeg(tag), ...f.path.split('/').map(safeSeg)].join('/');
+  const lines = ['# ' + cl(tag) + ' / ' + cl(state.board) + ' — ' + files.length + ' files',
                  '# Run from the target root; tree: tag/board/variant/category/[ota/]; rerun to resume'];
-  const dirs = [...new Set(files.map(f => tag + '/' + f.path.split('/').slice(0, -1).join('/')))].sort();
-  dirs.forEach(d => lines.push("mkdir -p '" + d + "'"));
-  files.forEach(f => lines.push("curl -fL --retry 3 -C - -o '" + tag + '/' + f.path + "' '" + f.url + "'"));
+  const dirs = [...new Set(files.map(f => rel(f).split('/').slice(0, -1).join('/')))].sort();
+  dirs.forEach(d => lines.push('mkdir -p ' + sq(d)));
+  files.forEach(f => lines.push('curl -fL --retry 3 -C - -o ' + sq(rel(f)) + ' ' + sq(f.url)));
   return lines.join('\n');
 }
 function aria2Entries(files, base) { // 目录树: base + tag/板卡/变体/类目/[ota/]
@@ -839,7 +842,6 @@ const idbKv = (mode, k, v) => new Promise((res, rej) => { // 轻量 KV(IndexedDB
   rq.onerror = () => rej(rq.error);
 });
 async function pickRootDir() { // 仅首次弹窗选择; 句柄记忆(IDB), 权限吊销时才重选
-  state.dlHandleReady = true;
   const okOrPrompt = async h => { // granted 直用; denied 提示并不再弹选择器; prompt 一键确认
     const p = await h.queryPermission({mode: 'readwrite'});
     if (p === 'granted') return h;
@@ -870,17 +872,22 @@ async function pickRootDir() { // 仅首次弹窗选择; 句柄记忆(IDB), 权�
   // startIn 只认固定位置或已授权句柄: 优先上次句柄, 否则按 Setup-Download 中的已知目录名定位
   const WELL = [['downloads', 'downloads'], ['documents', 'documents'], ['desktop', 'desktop'],
                 ['pictures', 'pictures'], ['music', 'music'], ['videos', 'videos']];
+  const WELLNAME = {downloads: 'Downloads', documents: 'Documents', desktop: 'Desktop',
+                    pictures: 'Pictures', music: 'Music', videos: 'Videos'};
   let startIn = state.dlRootHandle || 'downloads';
   const dv = ($('#dl-root').value.trim() || '~/Downloads').toLowerCase();
   for (const [name, token] of WELL)
     if (dv === '~/' + name || dv.includes('/' + name + '/')) { startIn = token; break; }
   let root = await window.showDirectoryPicker({mode: 'readwrite', startIn});
   const pickedName = root.name;
-  // 所选目录 ≠ Download 配置的末级目录时, 自动进入/创建该子目录作为真实下载根
+  // 自动下钻只在选中锚点本身时生效(惰性点 Downloads 而配置指向子目录);
+  // 主动选中的目录即新根, 不强加旧配置末级
   const want = ($('#dl-root').value.trim() || '~/Downloads').replace(/\/+$/, '').split('/').pop();
   const WELLN = ['downloads', 'download', 'downloadsfolder'];
+  const anchor = typeof startIn === 'string' ? (WELLNAME[startIn] || startIn) : null;
+  const anchorPick = anchor && pickedName.toLowerCase() === anchor.toLowerCase();
   let sub = '';
-  if (want && !WELLN.includes(want.toLowerCase()) && root.name !== want) {
+  if (want && !WELLN.includes(want.toLowerCase()) && root.name !== want && anchorPick) {
     try {
       root = await root.getDirectoryHandle(want, {create: true});
       sub = want;
@@ -889,26 +896,27 @@ async function pickRootDir() { // 仅首次弹窗选择; 句柄记忆(IDB), 权�
   }
   state.dlRootHandle = root;
   $('#dl-root-stat').textContent = root.name; // 当前生效的目录名
-  // 回写 Download 路径(浏览器拿不到绝对路径; 以选择器起始目录为锚点推断父级, 尽力同步)
-  { const cur = $('#dl-root').value.trim();
-    if (cur.startsWith('~') && pickedName) {
-      const WELLNAME = {downloads: 'Downloads', documents: 'Documents', desktop: 'Desktop',
-                        pictures: 'Pictures', music: 'Music', videos: 'Videos'};
-      const anchor = typeof startIn === 'string' ? (WELLNAME[startIn] || startIn) : null;
-      let nv;
-      if (anchor && pickedName.toLowerCase() === anchor.toLowerCase()) {
-        // 选中的就是起始目录本身: 路径 = <锚点>[/<自动下钻子目录>]
-        nv = '~/' + anchor + (sub ? '/' + sub : '');
-      } else if (anchor) {
-        // 起始目录里进入了子目录: 路径 = <锚点>/<所选子目录>[/<下钻>]
-        nv = '~/' + anchor + '/' + pickedName + (sub ? '/' + sub : '');
-      } else {
-        const segs = cur.replace(/\/+$/, '').split('/');
-        segs[segs.length - 1] = pickedName;
-        nv = segs.join('/') + (sub ? '/' + sub : '');
-      }
-      if (nv !== cur) { $('#dl-root').value = nv; localStorage.setItem('dl-root', nv); }
-    } }
+  // 回写 Download 路径(浏览器拿不到绝对路径; 以 startIn 锚点推断, 尽力同步)
+  if (pickedName) {
+    const cur = $('#dl-root').value.trim(); // 空值/绝对路径也要回写, 不能留着旧值
+    let nv;
+    // 绝对路径末级与选中目录同名: 大概率重选的就是原目录, 保留原值不换成推断的 ~ 路径
+    const keepAbs = cur && !cur.startsWith('~') &&
+                    cur.replace(/\/+$/, '').split('/').pop() === pickedName;
+    if (keepAbs) nv = cur;
+    else if (anchor && pickedName.toLowerCase() === anchor.toLowerCase()) {
+      // 选中的就是起始目录本身: 路径 = <锚点>[/<自动下钻子目录>]
+      nv = '~/' + anchor + (sub ? '/' + sub : '');
+    } else if (anchor) {
+      // 起始目录里进入了子目录: 路径 = <锚点>/<所选子目录>[/<下钻>]
+      nv = '~/' + anchor + '/' + pickedName + (sub ? '/' + sub : '');
+    } else {
+      const segs = (cur || '~/Downloads').replace(/\/+$/, '').split('/');
+      segs[segs.length - 1] = pickedName;
+      nv = segs.join('/') + (sub ? '/' + sub : '');
+    }
+    if (nv !== cur) { $('#dl-root').value = nv; localStorage.setItem('dl-root', nv); }
+  }
   try { await idbKv('readwrite', 'dlRoot', root); } catch (e) {}
   return root;
 }
@@ -1154,7 +1162,7 @@ function dlPump() { // 动态并发调度: 按标题栏 Parallel 值补位, 启�
 async function downloadStructured(files) {
   const tag = state.tag;
   const root = await pickRootDir();
-  try { await root.getDirectoryHandle(tag, {create: true}); } // 探测: 句柄指向的目录已不存在时提前失败
+  try { await root.getDirectoryHandle(safeSeg(tag), {create: true}); } // 探测: 句柄失效提前失败; 路径与任务 segs 对齐
   catch (e) {
     state.dlRootHandle = null;
     try { await idbKv('readwrite', 'dlRoot', null); } catch (e2) {}
@@ -1271,6 +1279,14 @@ $('#btn-aria2-push').addEventListener('click', async () => { // 无弹窗, 复�
   let h = null;
   try { h = (await idbKv('readonly', 'dlRoot')) || null; } catch (e) {}
   if (!h) { state.dlHandleReady = true; return; }
+  { // 句柄名与记录路径末级不一致(迁移重置等残留): 视同失效, 免得下载落进旧目录
+    const p = (localStorage.getItem('dl-root') || '~/Downloads').replace(/\/+$/, '');
+    if (h.name.toLowerCase() !== p.split('/').pop().toLowerCase()) {
+      try { await idbKv('readwrite', 'dlRoot', null); } catch (e2) {}
+      console.info('cleared download dir handle inconsistent with recorded path');
+      state.dlHandleReady = true; return;
+    }
+  }
   try {
     if (await h.queryPermission({mode: 'readwrite'}) !== 'granted') {
       state.dlRootHandle = h; // 权限待确认也先缓存(点击时一键授权)
@@ -1324,10 +1340,31 @@ $('#btn-download').addEventListener('click', () => downloadAll(selectedFiles()))
 { const v = localStorage.getItem('dl-root');
    if (!v || v === '~/Downloads/armbian') localStorage.setItem('dl-root', '~/Downloads'); }
 $('#dl-root').value = localStorage.getItem('dl-root') || '~/Downloads';
+// 手改 Download 路径 → 同步记忆句柄: 新路径在旧根之下直接下钻生效, 其余作废待重选
+async function dlRootSyncHandle(prev, v) {
+  let h = state.dlRootHandle;
+  if (!h) return;
+  const p = (prev || '~/Downloads').replace(/\/+$/, ''), n = v.replace(/\/+$/, '');
+  if (n === p) return;
+  // 句柄名须与记录路径末级一致(迁移残留/推断误差), 否则下钻会建到错误目录
+  if (h.name.toLowerCase() !== p.split('/').pop().toLowerCase()) h = null;
+  if (h && n.startsWith(p + '/')) {
+    try {
+      // 段不清洗: 非法段(. / ..)让 API 抛错走作废, 与输入框/aria2 用的原始路径保持一致
+      for (const sg of n.slice(p.length + 1).split('/').filter(Boolean))
+        h = await h.getDirectoryHandle(sg, {create: true});
+    } catch (e) { h = null; }
+  } else h = null; // 上级/分叉/空值: 句柄不可达, 下次 Add 重选
+  state.dlRootHandle = h;
+  try { await idbKv('readwrite', 'dlRoot', h); } catch (e) {}
+  $('#dl-root-stat').textContent = h ? h.name : '';
+}
 $('#dl-root').addEventListener('change', () => {
+  const prev = localStorage.getItem('dl-root');
   const v = $('#dl-root').value.trim();
   localStorage.setItem('dl-root', v);
   if (v) toast('Download path: ' + v);
+  dlRootSyncHandle(prev, v);
 });
 
 dlTaskRestore();
