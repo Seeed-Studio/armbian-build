@@ -741,7 +741,7 @@ function dlTaskAddRows(files, mk) { // 批量登记任务行: mk(f,i) 给出差�
   // 全路径判重: 防双击/异步间隙重复登记
   const inQueue = new Set(state.dlTasks.map(t => t.segs.join('/')));
   files.forEach((f, i) => {
-    const segs = [state.tag, ...f.path.split('/').map(safeSeg)];
+    const segs = [safeSeg(state.tag), ...f.path.split('/').map(safeSeg)];
     if (inQueue.has(segs.join('/'))) return;
     inQueue.add(segs.join('/'));
     const t = Object.assign({id: ++state.dlSeq, segs, name: segs.slice(1).join('/'), url: f.url,
@@ -842,6 +842,10 @@ const idbKv = (mode, k, v) => new Promise((res, rej) => { // 轻量 KV(IndexedDB
   rq.onerror = () => rej(rq.error);
 });
 async function pickRootDir() { // 仅首次弹窗选择; 句柄记忆(IDB), 权限吊销时才重选
+  if (state.dlRootSync) { // 手改路径的同步还没落地: 先等它, 免得本批拿旧根
+    const s = state.dlRootSync; state.dlRootSync = null;
+    try { await s; } catch (e) {}
+  }
   const okOrPrompt = async h => { // granted 直用; denied 提示并不再弹选择器; prompt 一键确认
     const p = await h.queryPermission({mode: 'readwrite'});
     if (p === 'granted') return h;
@@ -1364,7 +1368,7 @@ $('#dl-root').addEventListener('change', () => {
   const v = $('#dl-root').value.trim();
   localStorage.setItem('dl-root', v);
   if (v) toast('Download path: ' + v);
-  dlRootSyncHandle(prev, v);
+  state.dlRootSync = dlRootSyncHandle(prev, v); // 存 promise: pickRootDir 入口先 await
 });
 
 dlTaskRestore();
