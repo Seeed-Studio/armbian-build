@@ -139,6 +139,7 @@
   .row-title { font-weight: 700; font-size: 14px; color: #51707c; }
   .row-title svg { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; }
   .row-meta { color: #7b8fa0; font-size: 12.5px; }
+  .row-meta .kern { color: #c0392b; }
   .row-info { color: #2c6fbf; font-size: 12.5px; text-decoration: underline;
               text-decoration-style: dotted; margin-left: 8px; }
   .row-info:hover { color: #1a4d8f; }
@@ -292,7 +293,7 @@ function synthLinks(slots, manifests, field) {
 
 const BOARD_PAT = /Recomputer-([A-Za-z0-9][A-Za-z0-9-]*?)_/;
 const VER_PAT = /^Armbian[^_]*_([^_]+)/;               // Armbian[-unofficial]_26.11.0-trunk_…
-const REL_PAT = /_([a-z]+)_vendor_([0-9][\w.-]*?)(?:_|-crypt(?:_minimal)?|\.img)/; // release + kernel, incl. suffixless CLI
+const REL_PAT = /_([a-z]+)_vendor(?:-next)?_([0-9][\w.-]*?)(?:_|-crypt(?:_minimal)?|\.img)/; // release + kernel; vendor-next = v5 U-Boot
 const VARIANT_TITLE = { cli: "Minimal", desktop: "Desktop" };
 // Row-title icons + the Loader chip — static SVG literals only; svgIcon()
 // parses them into elements (el() is textContent-only by XSS contract).
@@ -320,7 +321,7 @@ function parse(name, size, url, secure, lk) {
   // ..._trixie_vendor_6.1.172.img.xz and ..._6.1.172-crypt[_AB_PART].img.xz.
   const variant = name.indexOf("_gnome_desktop") >= 0 || name.indexOf("_gnome-crypt_desktop") >= 0 ? "desktop"
                 : name.indexOf("_minimal") >= 0 || name.indexOf("-crypt_minimal") >= 0
-                  || /_vendor_[0-9][\w.-]*(?:-crypt)?(?:_AB_PART)?(?:\.img|_OTA\.)/.test(name) ? "cli" : null;
+                  || /_vendor(?:-next)?_[0-9][\w.-]*(?:-crypt)?(?:_AB_PART)?(?:\.img|_OTA\.)/.test(name) ? "cli" : null;
   if (!variant) return null;
   const mode = name.indexOf("_AB_PART") >= 0 ? "ab" : "recovery";
   const crypt = name.indexOf("-crypt") >= 0;
@@ -411,8 +412,15 @@ function buildRow(entry, opts, slot) {
   const head = el("div", "row-head");
   const title = el("span", "row-title", VARIANT_TITLE[entry.variant]);
   if (VARIANT_ICON[entry.variant]) title.prepend(svgIcon(VARIANT_ICON[entry.variant]));
-  const meta = [entry.release, entry.ver, entry.kernel].filter(Boolean).join(" - ");
-  if (meta) head.appendChild(el("span", "row-meta", "- " + meta));
+  // kernel renders red, release/version keep the gray meta tone
+  const metaParts = [["release", entry.release], ["ver", entry.ver], ["kern", entry.kernel]];
+  const metaBits = metaParts.filter(p => p[1]).map(p =>
+      p[0] === "kern" ? el("span", "kern", p[1]) : el("span", null, p[1]));
+  if (metaBits.length) {
+    const meta = el("span", "row-meta", "- ");
+    metaBits.forEach((b, i) => { if (i) meta.appendChild(document.createTextNode(" - ")); meta.appendChild(b); });
+    head.appendChild(meta);
+  }
   if (entry.d && entry.d.txt) {
     const v = entry.d.txt;
     const a = el("a", "row-info", "Build info");
